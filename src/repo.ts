@@ -45,6 +45,16 @@ const MAX_BLAME_HISTORY_BYTES = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 /** the DO SQLite storage ceiling gc must not cross while duplicating objects */
 const DO_STORAGE_CAP = 10 * 1024 * 1024 * 1024;
+/**
+ * gc runs synchronously under blockConcurrencyWhile, so a slow sweep
+ * monopolizes the isolate. On celld that starves the node-lease renewal
+ * (~10s TTL) and the node self-fences — a repo whose gc never finishes
+ * turns every push into a 20s node restart (2026-08-19 outage). Budget
+ * well under the TTL and degrade to skipped instead. On runtimes that
+ * freeze Date.now() during synchronous execution (Cloudflare Workers)
+ * the budget never trips, which is no worse than not having one.
+ */
+const GC_TIME_BUDGET_MS = 5_000;
 /** default push cap when MAX_PUSH_MB is unset, in MiB (matches env.ts docs) */
 const DEFAULT_MAX_PUSH_MB = 512;
 /** an upload-pack request is wants/haves/caps only — a few hundred KB at most */
@@ -252,11 +262,17 @@ export class RepoCell extends DurableObject<Env> {
     if (this.store.objectCount() > 300_000) {
       return { removed: 0, kept: this.store.objectCount(), skipped: true };
     }
+    const deadline = Date.now() + GC_TIME_BUDGET_MS;
     const reachable = new OidSet(Math.max(this.store.objectCount(), 4096));
     const stack: string[] = this.store.refs().map((r) => r.target);
     const head = this.store.resolveHead();
     if (head) stack.push(head);
     while (stack.length) {
+      // nothing is mutated during the walk, so an over-budget abort is clean
+      if (Date.now() > deadline) {
+        console.log("[gc] over budget during reachability walk, skipped");
+        return { removed: 0, kept: 0, skipped: true };
+      }
       const oid = stack.pop()!;
       if (!reachable.addHex(oid)) continue;
       const meta = this.store.typeAndSize(oid);
@@ -294,6 +310,12 @@ export class RepoCell extends DurableObject<Env> {
       // base or reachable object stranded inside a pack survives the drop
       let migrated = 0;
       for (let i = 0; i < reachable.size; i++) {
+        // an aborted migration leaves duplicated loose copies and the packs
+        // intact — correct data, just unreclaimed space; the next gc retries
+        if (Date.now() > deadline) {
+          console.log("[gc] over budget during pack migration, skipped");
+          return { removed: 0, kept: reachable.size, skipped: true };
+        }
         const oid = reachable.atHex(i);
         if (this.store.packs.lookup(oid)) {
           const obj = this.store.get(oid);
@@ -308,6 +330,11 @@ export class RepoCell extends DurableObject<Env> {
     }
     // sweep loose objects (including anything just migrated) unreachable now
     for (const oid of this.store.allOids()) {
+      // each delete is individually safe; stopping early just leaves garbage
+      if (Date.now() > deadline) {
+        console.log("[gc] over budget during loose sweep, skipped");
+        return { removed, kept: reachable.size, skipped: true };
+      }
       if (!reachable.hasHex(oid)) {
         this.store.deleteObject(oid);
         removed++;
